@@ -11,4 +11,8 @@ public class AuthResponse
     public string? RefreshToken { get; set; }
 
     public bool RequiresTwoFactor { get; set; }
+
+    public string? TwoFactorToken { get; set; }
+
+    public string? ResetToken { get; set; }
 }

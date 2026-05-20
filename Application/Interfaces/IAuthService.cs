@@ -20,6 +20,8 @@ public interface IAuthService
 
     Task<AuthResponse> LogoutAsync(LogoutRequest request);
 
+    Task<AuthResponse> GoogleLoginAsync(GoogleLoginRequest request);
+
     Task<EnableTwoFactorResponse> GenerateTwoFactorSetupAsync(string userId);
 
     Task<AuthResponse> EnableTwoFactorAsync(string userId, string code);

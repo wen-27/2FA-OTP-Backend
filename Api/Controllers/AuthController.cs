@@ -81,6 +81,14 @@ public class AuthController : ControllerBase
         return result.Success ? Ok(result) : BadRequest(result);
     }
 
+    [HttpPost("google")]
+    public async Task<IActionResult> GoogleLogin(GoogleLoginRequest request)
+    {
+        var result = await _authService.GoogleLoginAsync(request);
+
+        return result.Success ? Ok(result) : BadRequest(result);
+    }
+
     [Authorize]
     [HttpGet("2fa/setup")]
     public async Task<IActionResult> SetupTwoFactor()

@@ -16,6 +16,8 @@ public class AppDbContext : IdentityDbContext<ApplicationUser>
 
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
 
+    public DbSet<PendingTwoFactor> PendingTwoFactors => Set<PendingTwoFactor>();
+
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);
@@ -40,6 +42,8 @@ public class AppDbContext : IdentityDbContext<ApplicationUser>
                 .IsRequired()
                 .HasMaxLength(6);
 
+            entity.Property(x => x.Token);
+
             entity.HasOne(x => x.User)
                 .WithMany()
                 .HasForeignKey(x => x.UserId);
@@ -52,6 +56,22 @@ public class AppDbContext : IdentityDbContext<ApplicationUser>
             entity.Property(x => x.Action)
                 .IsRequired()
                 .HasMaxLength(100);
+        });
+
+        builder.Entity<PendingTwoFactor>(entity =>
+        {
+            entity.HasKey(x => x.Id);
+
+            entity.Property(x => x.Code)
+                .IsRequired()
+                .HasMaxLength(6);
+
+            entity.Property(x => x.Token)
+                .IsRequired();
+
+            entity.HasOne(x => x.User)
+                .WithMany()
+                .HasForeignKey(x => x.UserId);
         });
     }
 }

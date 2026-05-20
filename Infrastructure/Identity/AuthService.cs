@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Encodings.Web;
 using Application.DTOs.Auth;
 using Application.Interfaces;
+using Google.Apis.Auth;
 using Infrastructure.Data;
 using Infrastructure.Security;
 using Microsoft.AspNetCore.Http;
@@ -153,58 +154,83 @@ public class AuthService : IAuthService
             return new AuthResponse { Success = false, Message = "Credenciales inválidas." };
         }
 
-        if (await _userManager.GetTwoFactorEnabledAsync(user))
+        var previousCodes = await _context.PendingTwoFactors
+            .Where(x => x.UserId == user.Id && !x.IsUsed)
+            .ToListAsync();
+
+        foreach (var prev in previousCodes)
+            prev.IsUsed = true;
+
+        var code = GenerateOtpCode();
+        var twoFactorToken = Guid.NewGuid().ToString("N");
+
+        _context.PendingTwoFactors.Add(new PendingTwoFactor
         {
-            return new AuthResponse
-            {
-                Success = true,
-                Message = "Se requiere código 2FA.",
-                RequiresTwoFactor = true
-            };
-        }
+            UserId = user.Id,
+            Code = code,
+            Token = twoFactorToken,
+            ExpiresAt = DateTime.UtcNow.AddMinutes(5)
+        });
 
-        var accessToken = await _jwtService.GenerateAccessTokenAsync(user);
-        var refreshToken = await CreateRefreshTokenAsync(user);
+        await _context.SaveChangesAsync();
 
-        await _auditService.LogAsync("LOGIN_SUCCESS", true, user.Id);
+        await _emailService.SendEmailAsync(
+            user.Email!,
+            "Código de verificación de acceso",
+            $@"
+<h2>Verificación de dos pasos</h2>
+<p>Hola {user.FullName}, ingresaste tu contraseña correctamente.</p>
+<p>Tu código de verificación es:</p>
+<h1 style=""letter-spacing: 8px;"">{code}</h1>
+<p>Este código expira en <strong>5 minutos</strong>.</p>
+<p>Si no fuiste tú, ignora este mensaje.</p>
+"
+        );
+
+        await _auditService.LogAsync("LOGIN_2FA_SENT", true, user.Id);
 
         return new AuthResponse
         {
             Success = true,
-            Message = "Login correcto.",
-            AccessToken = accessToken,
-            RefreshToken = refreshToken
+            Message = "Se envió un código de verificación a tu correo.",
+            RequiresTwoFactor = true,
+            TwoFactorToken = twoFactorToken
         };
     }
 
     public async Task<AuthResponse> VerifyTwoFactorAsync(VerifyTwoFactorRequest request)
     {
-        var user = await _userManager.FindByEmailAsync(request.Email);
+        var pending = await _context.PendingTwoFactors
+            .Include(x => x.User)
+            .FirstOrDefaultAsync(x =>
+                x.Token == request.TwoFactorToken &&
+                !x.IsUsed &&
+                x.ExpiresAt > DateTime.UtcNow);
 
-        if (user is null)
-            return new AuthResponse { Success = false, Message = "Usuario no encontrado." };
-
-        var isValid = await _userManager.VerifyTwoFactorTokenAsync(
-            user,
-            _userManager.Options.Tokens.AuthenticatorTokenProvider,
-            request.Code
-        );
-
-        if (!isValid)
+        if (pending is null)
         {
-            await _auditService.LogAsync("2FA_FAILED", false, user.Id);
-            return new AuthResponse { Success = false, Message = "Código 2FA inválido." };
+            await _auditService.LogAsync("2FA_FAILED", false);
+            return new AuthResponse { Success = false, Message = "Código inválido o sesión expirada." };
         }
 
-        var accessToken = await _jwtService.GenerateAccessTokenAsync(user);
-        var refreshToken = await CreateRefreshTokenAsync(user);
+        if (pending.Code != request.Code)
+        {
+            await _auditService.LogAsync("2FA_FAILED", false, pending.UserId);
+            return new AuthResponse { Success = false, Message = "Código inválido o sesión expirada." };
+        }
 
-        await _auditService.LogAsync("2FA_SUCCESS", true, user.Id);
+        pending.IsUsed = true;
+        await _context.SaveChangesAsync();
+
+        var accessToken = await _jwtService.GenerateAccessTokenAsync(pending.User);
+        var refreshToken = await CreateRefreshTokenAsync(pending.User);
+
+        await _auditService.LogAsync("LOGIN_SUCCESS", true, pending.UserId);
 
         return new AuthResponse
         {
             Success = true,
-            Message = "2FA verificado correctamente.",
+            Message = "Autenticación completada correctamente.",
             AccessToken = accessToken,
             RefreshToken = refreshToken
         };
@@ -228,21 +254,19 @@ public class AuthService : IAuthService
             .ToListAsync();
 
         foreach (var previousOtp in previousOtps)
-        {
             previousOtp.IsUsed = true;
-        }
 
         var code = GenerateOtpCode();
+        var resetToken = Guid.NewGuid().ToString("N");
 
-        var otp = new PasswordResetOtp
+        _context.PasswordResetOtps.Add(new PasswordResetOtp
         {
             UserId = user.Id,
             Code = code,
-            ExpiresAt = DateTime.UtcNow.AddMinutes(10),
-            IsUsed = false
-        };
+            Token = resetToken,
+            ExpiresAt = DateTime.UtcNow.AddMinutes(10)
+        });
 
-        _context.PasswordResetOtps.Add(otp);
         await _context.SaveChangesAsync();
 
         await _emailService.SendEmailAsync(
@@ -250,9 +274,11 @@ public class AuthService : IAuthService
             "Código para restablecer contraseña",
             $@"
 <h2>Recuperación de contraseña</h2>
+<p>Hola {user.FullName}, recibimos una solicitud para restablecer tu contraseña.</p>
 <p>Tu código de recuperación es:</p>
-<h1>{code}</h1>
-<p>Este código vence en 10 minutos.</p>
+<h1 style=""letter-spacing: 8px;"">{code}</h1>
+<p>Este código vence en <strong>10 minutos</strong>.</p>
+<p>Si no fuiste tú, ignora este mensaje.</p>
 "
         );
 
@@ -261,37 +287,32 @@ public class AuthService : IAuthService
         return new AuthResponse
         {
             Success = true,
-            Message = "Si el correo existe, se enviará un código."
+            Message = "Si el correo existe, se enviará un código.",
+            ResetToken = resetToken
         };
     }
 
     public async Task<AuthResponse> ResetPasswordAsync(ResetPasswordRequest request)
     {
-        var user = await _userManager.FindByEmailAsync(request.Email);
-
-        if (user is null)
-            return new AuthResponse { Success = false, Message = "Código inválido o expirado." };
-
         var otp = await _context.PasswordResetOtps
-            .Where(x =>
-                x.UserId == user.Id &&
+            .Include(x => x.User)
+            .FirstOrDefaultAsync(x =>
+                x.Token == request.ResetToken &&
                 x.Code == request.Code &&
                 !x.IsUsed &&
-                x.ExpiresAt > DateTime.UtcNow)
-            .OrderByDescending(x => x.CreatedAt)
-            .FirstOrDefaultAsync();
+                x.ExpiresAt > DateTime.UtcNow);
 
         if (otp is null)
         {
-            await _auditService.LogAsync("RESET_PASSWORD_FAILED", false, user.Id);
+            await _auditService.LogAsync("RESET_PASSWORD_FAILED", false);
             return new AuthResponse { Success = false, Message = "Código inválido o expirado." };
         }
 
-        var resetToken = await _userManager.GeneratePasswordResetTokenAsync(user);
+        var passwordToken = await _userManager.GeneratePasswordResetTokenAsync(otp.User);
 
         var result = await _userManager.ResetPasswordAsync(
-            user,
-            resetToken,
+            otp.User,
+            passwordToken,
             request.NewPassword
         );
 
@@ -307,7 +328,7 @@ public class AuthService : IAuthService
         otp.IsUsed = true;
         await _context.SaveChangesAsync();
 
-        await _auditService.LogAsync("RESET_PASSWORD_SUCCESS", true, user.Id);
+        await _auditService.LogAsync("RESET_PASSWORD_SUCCESS", true, otp.UserId);
 
         return new AuthResponse { Success = true, Message = "Contraseña actualizada correctamente." };
     }
@@ -445,6 +466,81 @@ public class AuthService : IAuthService
         await _auditService.LogAsync("DISABLE_2FA", true, user.Id);
 
         return new AuthResponse { Success = true, Message = "2FA desactivado correctamente." };
+    }
+
+    public async Task<AuthResponse> GoogleLoginAsync(GoogleLoginRequest request)
+    {
+        // 1. Validar el ID Token contra las claves públicas de Google
+        GoogleJsonWebSignature.Payload payload;
+        try
+        {
+            var settings = new GoogleJsonWebSignature.ValidationSettings
+            {
+                Audience = new[] { _configuration["Authentication:Google:ClientId"] }
+            };
+            payload = await GoogleJsonWebSignature.ValidateAsync(request.IdToken, settings);
+        }
+        catch (InvalidJwtException)
+        {
+            await _auditService.LogAsync("GOOGLE_LOGIN_FAILED", false);
+            return new AuthResponse { Success = false, Message = "Token de Google inválido o expirado." };
+        }
+
+        // 2. Garantizar que el email de Google esté verificado
+        if (!payload.EmailVerified)
+            return new AuthResponse { Success = false, Message = "La cuenta de Google no tiene email verificado." };
+
+        // 3. Buscar si el usuario ya tiene este login de Google vinculado
+        var user = await _userManager.FindByLoginAsync("Google", payload.Subject);
+
+        if (user is null)
+        {
+            // 4. Buscar por email: el usuario puede haber creado antes una cuenta con contraseña
+            user = await _userManager.FindByEmailAsync(payload.Email);
+
+            if (user is null)
+            {
+                // 5a. Crear nuevo usuario — no requiere contraseña ni confirmación de email
+                user = new ApplicationUser
+                {
+                    UserName = payload.Email,
+                    Email = payload.Email,
+                    FullName = string.IsNullOrWhiteSpace(payload.Name) ? payload.Email : payload.Name,
+                    EmailConfirmed = true
+                };
+
+                var createResult = await _userManager.CreateAsync(user);
+
+                if (!createResult.Succeeded)
+                {
+                    return new AuthResponse
+                    {
+                        Success = false,
+                        Message = string.Join(", ", createResult.Errors.Select(e => e.Description))
+                    };
+                }
+
+                await _userManager.AddToRoleAsync(user, "User");
+            }
+
+            // 5b. Vincular este login de Google al usuario (nuevo o existente)
+            var loginInfo = new UserLoginInfo("Google", payload.Subject, "Google");
+            await _userManager.AddLoginAsync(user, loginInfo);
+        }
+
+        // 6. Emitir tokens directamente — Google ya autenticó al usuario, no se aplica 2FA por email
+        var accessToken = await _jwtService.GenerateAccessTokenAsync(user);
+        var refreshToken = await CreateRefreshTokenAsync(user);
+
+        await _auditService.LogAsync("GOOGLE_LOGIN_SUCCESS", true, user.Id);
+
+        return new AuthResponse
+        {
+            Success = true,
+            Message = "Autenticación con Google exitosa.",
+            AccessToken = accessToken,
+            RefreshToken = refreshToken
+        };
     }
 
     private async Task<string> CreateRefreshTokenAsync(ApplicationUser user)
